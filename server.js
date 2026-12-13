@@ -22,24 +22,44 @@ const rooms = new Map();
 io.on('connection', (socket) => {
   socket.on('register_user', (payload) => {
     const name = typeof payload === 'string' ? payload.trim() : (payload && payload.name ? String(payload.name).trim() : '');
+    const email = (payload && typeof payload === 'object' && payload.email) ? String(payload.email).trim().toLowerCase() : '';
     const elo = (payload && typeof payload === 'object' && payload.elo) ? payload.elo : 800;
     if (!name) return;
     const key = name.toLowerCase();
-    users.set(key, { name, elo, socketId: socket.id });
+    const prev = users.get(key);
+    users.set(key, { name, email: email || (prev && prev.email) || '', elo, socketId: socket.id });
     socketToName.set(socket.id, name);
 
     if (pendingRequests.has(key)) {
-      pendingRequests.get(key).forEach((from) => {
-        socket.emit('friend_request', { from, to: name });
-      });
+      pendingRequests.get(key).forEach((from) => socket.emit('friend_request', { from, to: name }));
       pendingRequests.delete(key);
     }
     if (pendingAccepts.has(key)) {
-      pendingAccepts.get(key).forEach((from) => {
-        socket.emit('friend_accepted', { from, to: name });
-      });
+      pendingAccepts.get(key).forEach((from) => socket.emit('friend_accepted', { from, to: name }));
       pendingAccepts.delete(key);
     }
+  });
+
+  socket.on('claim_nickname', ({ name, email, elo } = {}, cb) => {
+    const clean = (name || '').trim();
+    const key = clean.toLowerCase();
+    const em = (email || '').trim().toLowerCase();
+    if (clean.length < 2) return cb && cb({ ok: false, error: 'too_short' });
+    const existing = users.get(key);
+    if (existing && existing.email && em && existing.email !== em) {
+      return cb && cb({ ok: false, error: 'taken' });
+    }
+    if (existing && !existing.email && existing.socketId && existing.socketId !== socket.id) {
+      return cb && cb({ ok: false, error: 'taken' });
+    }
+    const oldName = socketToName.get(socket.id);
+    if (oldName && oldName.toLowerCase() !== key) {
+      const oldRec = users.get(oldName.toLowerCase());
+      if (oldRec && (!em || oldRec.email === em)) users.delete(oldName.toLowerCase());
+    }
+    users.set(key, { name: clean, email: em || (existing && existing.email) || '', elo: elo || (existing && existing.elo) || 800, socketId: socket.id });
+    socketToName.set(socket.id, clean);
+    if (cb) cb({ ok: true, name: clean });
   });
 
   socket.on('search_users', ({ query } = {}) => {
@@ -120,7 +140,7 @@ io.on('connection', (socket) => {
     if (nm) {
       const cur = users.get(nm.toLowerCase());
       if (cur && cur.socketId === socket.id) {
-        users.set(nm.toLowerCase(), { name: cur.name, elo: cur.elo, socketId: null });
+        users.set(nm.toLowerCase(), { name: cur.name, email: cur.email || '', elo: cur.elo, socketId: null });
       }
       socketToName.delete(socket.id);
     }
