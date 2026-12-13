@@ -16,6 +16,7 @@ const users = new Map();
 const socketToName = new Map();
 const pendingRequests = new Map();
 const pendingAccepts = new Map();
+const pendingChallenges = new Map();
 let waitingPlayer = null;
 const rooms = new Map();
 
@@ -46,12 +47,8 @@ io.on('connection', (socket) => {
     const em = (email || '').trim().toLowerCase();
     if (clean.length < 2) return cb && cb({ ok: false, error: 'too_short' });
     const existing = users.get(key);
-    if (existing && existing.email && em && existing.email !== em) {
-      return cb && cb({ ok: false, error: 'taken' });
-    }
-    if (existing && !existing.email && existing.socketId && existing.socketId !== socket.id) {
-      return cb && cb({ ok: false, error: 'taken' });
-    }
+    if (existing && existing.email && em && existing.email !== em) return cb && cb({ ok: false, error: 'taken' });
+    if (existing && !existing.email && existing.socketId && existing.socketId !== socket.id) return cb && cb({ ok: false, error: 'taken' });
     const oldName = socketToName.get(socket.id);
     if (oldName && oldName.toLowerCase() !== key) {
       const oldRec = users.get(oldName.toLowerCase());
@@ -98,6 +95,53 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('friend_challenge', ({ from, fromElo, to, tc, side } = {}) => {
+    if (!from || !to) return;
+    const target = users.get(to.trim().toLowerCase());
+    if (!target || !target.socketId) {
+      return socket.emit('challenge_offline', { to });
+    }
+    const challengeId = `ch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    pendingChallenges.set(challengeId, {
+      fromSocketId: socket.id, from, fromElo: fromElo || 800,
+      toSocketId: target.socketId, to: target.name, toElo: target.elo || 800,
+      tc: tc || { sec: 600, inc: 0, lbl: '10 րոպե' }, side: side || 'r'
+    });
+    io.to(target.socketId).emit('friend_challenge', { challengeId, from, fromElo: fromElo || 800, tc });
+  });
+
+  socket.on('challenge_response', ({ challengeId, accept } = {}) => {
+    const ch = pendingChallenges.get(challengeId);
+    if (!ch) return;
+    pendingChallenges.delete(challengeId);
+    const p1 = io.sockets.sockets.get(ch.fromSocketId);
+    const p2 = io.sockets.sockets.get(ch.toSocketId);
+    if (!accept) {
+      if (p1) p1.emit('challenge_declined', { by: ch.to });
+      return;
+    }
+    if (!p1 || !p2) return;
+    const roomId = `room_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    p1.join(roomId);
+    p2.join(roomId);
+    let c1 = ch.side === 'w' ? 'w' : (ch.side === 'b' ? 'b' : (Math.random() < 0.5 ? 'w' : 'b'));
+    let c2 = c1 === 'w' ? 'b' : 'w';
+    rooms.set(roomId, { w: c1 === 'w' ? p1.id : p2.id, b: c1 === 'b' ? p1.id : p2.id });
+    p1.emit('assigned_color', { color: c1, roomId, oppName: ch.to, oppElo: ch.toElo, tc: ch.tc });
+    p2.emit('assigned_color', { color: c2, roomId, oppName: ch.from, oppElo: ch.fromElo, tc: ch.tc });
+    io.to(roomId).emit('match_start');
+  });
+
+  socket.on('cancel_challenge', ({ to } = {}) => {
+    for (const [cid, ch] of pendingChallenges.entries()) {
+      if (ch.fromSocketId === socket.id && (!to || ch.to.toLowerCase() === to.toLowerCase())) {
+        pendingChallenges.delete(cid);
+        const tSock = io.sockets.sockets.get(ch.toSocketId);
+        if (tSock) tSock.emit('challenge_cancelled');
+      }
+    }
+  });
+
   socket.on('chat_message', ({ from, to, text } = {}) => {
     if (!from || !to || !text) return;
     const target = users.get(to.trim().toLowerCase());
@@ -106,22 +150,28 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('find_match', () => {
-    if (waitingPlayer && waitingPlayer.id !== socket.id) {
+  socket.on('find_match', (info = {}) => {
+    const myName = (info && info.name) || socketToName.get(socket.id) || 'Խաղացող';
+    const myElo = (info && info.elo) || 800;
+    if (waitingPlayer && waitingPlayer.socket.id !== socket.id) {
       const p1 = waitingPlayer;
-      const p2 = socket;
+      const p2 = { socket, name: myName, elo: myElo };
       waitingPlayer = null;
       const roomId = `room_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      p1.join(roomId);
-      p2.join(roomId);
-      rooms.set(roomId, { w: p1.id, b: p2.id });
-      p1.emit('assigned_color', { color: 'w', roomId });
-      p2.emit('assigned_color', { color: 'b', roomId });
+      p1.socket.join(roomId);
+      p2.socket.join(roomId);
+      rooms.set(roomId, { w: p1.socket.id, b: p2.socket.id });
+      p1.socket.emit('assigned_color', { color: 'w', roomId, oppName: p2.name, oppElo: p2.elo });
+      p2.socket.emit('assigned_color', { color: 'b', roomId, oppName: p1.name, oppElo: p1.elo });
       io.to(roomId).emit('match_start');
     } else {
-      waitingPlayer = socket;
+      waitingPlayer = { socket, name: myName, elo: myElo };
       socket.emit('searching');
     }
+  });
+
+  socket.on('cancel_search', () => {
+    if (waitingPlayer && waitingPlayer.socket.id === socket.id) waitingPlayer = null;
   });
 
   socket.on('move', ({ roomId, move } = {}) => {
@@ -129,7 +179,14 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
-    if (waitingPlayer && waitingPlayer.id === socket.id) waitingPlayer = null;
+    if (waitingPlayer && waitingPlayer.socket.id === socket.id) waitingPlayer = null;
+    for (const [cid, ch] of pendingChallenges.entries()) {
+      if (ch.fromSocketId === socket.id) {
+        pendingChallenges.delete(cid);
+        const tSock = io.sockets.sockets.get(ch.toSocketId);
+        if (tSock) tSock.emit('challenge_cancelled');
+      }
+    }
     for (const [roomId, r] of rooms.entries()) {
       if (r.w === socket.id || r.b === socket.id) {
         socket.to(roomId).emit('opponent_left');
@@ -149,4 +206,4 @@ io.on('connection', (socket) => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => console.log('Chess server listening on', PORT));
-  
+                                                                 
